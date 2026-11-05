@@ -1,0 +1,47 @@
+services:
+  verification-stub:
+    image: corporate-demo-backend:demo
+    build:
+      context: ..
+    command: ["python", "-m", "uvicorn", "scripts.dev_verification_stub:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DEMO_STUB_CORPORATE_KEY: ${DEMO_STUB_CORPORATE_KEY:?Set DEMO_STUB_CORPORATE_KEY in .env}
+      DEMO_STUB_CONTROL_KEY: ${DEMO_STUB_CONTROL_KEY:?Set DEMO_STUB_CONTROL_KEY in .env}
+      DEMO_STUB_CLIENT_ID: demo-portal
+    restart: unless-stopped
+
+  demo-api:
+    image: corporate-demo-backend:demo
+    environment:
+      DEMO_DATABASE_PATH: /data/demo.sqlite3
+      VERIFICATION_SERVICE_URL: http://verification-stub:8000
+      VERIFICATION_SERVICE_API_KEY: ${DEMO_STUB_CORPORATE_KEY:?Set DEMO_STUB_CORPORATE_KEY in .env}
+      CORPORATE_CLIENT_ID: demo-portal
+      DEMO_COOKIE_SECURE: "true"
+    volumes:
+      - demo_data:/data
+    depends_on:
+      - verification-stub
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ../../corporate-demo-frontend
+      args:
+        VITE_DEMO_STUB: "true"
+    environment:
+      DEMO_HOST: ${DEMO_HOST:?Set DEMO_HOST in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - demo-api
+    restart: unless-stopped
+
+volumes:
+  demo_data:
+  caddy_data:
+  caddy_config:
