@@ -34,7 +34,7 @@ def main() -> int:
         items = request("GET", "/demo/verifications", key)["verifications"]
         if args.outcome == "list":
             for item in items:
-                print(item["verification_id"], item["expected_user_id"], item["state"])
+                print(item["verification_id"], item["resource_label"], item["state"])
             return 0
         pending = next((item for item in items if item["state"] == "created"), None)
         if pending is None:

@@ -24,13 +24,13 @@ record_lock = Lock()
 
 
 class CreateRequest(BaseModel):
-    expected_user_id: str = Field(min_length=1)
     session_ref: str = Field(min_length=1)
     resource_label: str = Field(min_length=1)
 
 
 class ResolveRequest(BaseModel):
     outcome: Literal["success", "failed", "duress"]
+    subject_user_id: str = Field(default="employee-1", min_length=1)
 
 
 def require_corporate(authorization: str | None) -> None:
@@ -54,7 +54,7 @@ def create_verification(data: CreateRequest, authorization: str | None = Header(
                 record["state"] = "expired"
         records[verification_id] = {
             "verification_id": verification_id,
-            "expected_user_id": data.expected_user_id,
+            "resource_label": data.resource_label,
             "session_ref": data.session_ref,
             "state": "created",
             "qr_expires_at": now + timedelta(minutes=2),
@@ -106,7 +106,7 @@ def list_verifications(x_demo_key: str | None = Header(default=None)) -> dict:
         items = [
             {
                 "verification_id": record["verification_id"],
-                "expected_user_id": record["expected_user_id"],
+                "resource_label": record["resource_label"],
                 "state": record["state"],
             }
             for record in sorted(records.values(), key=lambda item: item["created_at"], reverse=True)
@@ -134,7 +134,7 @@ def resolve_verification(
         record["result"] = {
             "verification_id": record["verification_id"],
             "client_id": CLIENT_ID,
-            "expected_user_id": record["expected_user_id"],
+            "subject_user_id": data.subject_user_id,
             "session_ref": record["session_ref"],
             "state": "completed",
             "identity": identity,
