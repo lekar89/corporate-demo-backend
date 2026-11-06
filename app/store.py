@@ -15,6 +15,7 @@ class Session:
     session_ref: str
     verification_id: str | None
     decision: str
+    subject_user_id: str | None
 
 
 class SessionStore:
@@ -29,9 +30,13 @@ class SessionStore:
                     session_ref TEXT NOT NULL UNIQUE,
                     verification_id TEXT,
                     decision TEXT NOT NULL DEFAULT 'locked',
+                    subject_user_id TEXT,
                     expires_at REAL NOT NULL
                 )
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+            if "subject_user_id" not in columns:
+                db.execute("ALTER TABLE sessions ADD COLUMN subject_user_id TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.database_path, timeout=5)
@@ -69,27 +74,31 @@ class SessionStore:
             session_ref=row["session_ref"],
             verification_id=row["verification_id"],
             decision=row["decision"],
+            subject_user_id=row["subject_user_id"],
         )
 
     def lock(self, session: Session) -> None:
         with self._connect() as db:
             db.execute(
-                "UPDATE sessions SET verification_id = NULL, decision = 'locked' WHERE token_hash = ?",
+                "UPDATE sessions SET verification_id = NULL, decision = 'locked', subject_user_id = NULL WHERE token_hash = ?",
                 (session.token_hash,),
             )
 
     def attach_verification(self, session: Session, verification_id: str) -> None:
         with self._connect() as db:
             db.execute(
-                "UPDATE sessions SET verification_id = ?, decision = 'locked' WHERE token_hash = ?",
+                "UPDATE sessions SET verification_id = ?, decision = 'locked', subject_user_id = NULL WHERE token_hash = ?",
                 (verification_id, session.token_hash),
             )
 
-    def set_decision(self, session: Session, verification_id: str, decision: str) -> bool:
+    def set_decision(
+        self, session: Session, verification_id: str, decision: str,
+        subject_user_id: str | None = None,
+    ) -> bool:
         with self._connect() as db:
             cursor = db.execute(
-                "UPDATE sessions SET decision = ? WHERE token_hash = ? AND verification_id = ?",
-                (decision, session.token_hash, verification_id),
+                "UPDATE sessions SET decision = ?, subject_user_id = ? WHERE token_hash = ? AND verification_id = ?",
+                (decision, subject_user_id, session.token_hash, verification_id),
             )
             return cursor.rowcount == 1
 

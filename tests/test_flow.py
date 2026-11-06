@@ -1,6 +1,9 @@
 """Behavioral tests for the mock corporate website's trust boundary."""
 
 import json
+import hashlib
+import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -20,11 +23,11 @@ class FakeVerificationService:
         self.outcomes: dict[str, tuple[int, dict]] = {}
         self.reject_create = False
 
-    def create(self, employee_id: str, session_ref: str) -> dict:
+    def create(self, resource_label: str, session_ref: str) -> dict:
         if self.reject_create:
             raise VerificationServiceError("test failure")
         verification_id = str(uuid4())
-        self.requests[verification_id] = (employee_id, session_ref)
+        self.requests[verification_id] = (resource_label, session_ref)
         return {
             "verification_id": verification_id,
             "qr_payload": f"reauth:v1:{uuid4().hex}",
@@ -44,14 +47,15 @@ class FakeVerificationService:
         identity: str = "match",
         liveness: str = "passed",
         duress_signal: str = "not_detected",
+        subject_user_id: str = "employee-1",
     ) -> None:
-        employee_id, session_ref = self.requests[verification_id]
+        _, session_ref = self.requests[verification_id]
         self.outcomes[verification_id] = (
             200,
             {
                 "verification_id": verification_id,
                 "client_id": "demo-portal",
-                "expected_user_id": employee_id,
+                "subject_user_id": subject_user_id,
                 "session_ref": session_ref,
                 "state": "completed",
                 "identity": identity,
@@ -82,7 +86,7 @@ def begin(client: TestClient, employee_id: str = "employee-1") -> str:
     return created.json()["verification_id"]
 
 
-def test_pending_then_normal_result_releases_only_own_profile(demo):
+def test_pending_then_normal_result_releases_only_selected_profile(demo):
     client, service = demo
     listing = client.get("/api/employees")
     assert listing.status_code == 200
@@ -94,6 +98,56 @@ def test_pending_then_normal_result_releases_only_own_profile(demo):
     assert client.get(f"/api/verifications/{verification_id}/status").json() == {"status": "verified"}
     assert client.get("/api/employees/employee-1/profile").json()["position"] == "Керівниця відділу закупівель"
     assert client.get("/api/employees/employee-2/profile").status_code == 403
+
+
+def test_verified_visitor_can_open_another_employees_selected_profile(demo):
+    client, service = demo
+    verification_id = begin(client, "employee-2")
+    assert "Мельник" in service.requests[verification_id][0]
+    assert client.get("/api/employees/employee-2/profile").status_code == 403
+    service.finish(verification_id, subject_user_id="employee-1")
+    assert client.get(f"/api/verifications/{verification_id}/status").json() == {"status": "verified"}
+    assert client.get("/api/employees/employee-2/profile").json()["position"] == "Аналітик"
+    assert client.get("/api/employees/employee-1/profile").status_code == 403
+    assert client.get("/api/sessions/current").json()["employee_id"] == "employee-2"
+
+
+def test_unknown_subject_cannot_unlock_selected_profile(demo):
+    client, service = demo
+    verification_id = begin(client, "employee-2")
+    service.finish(verification_id, subject_user_id="unknown-user")
+    assert client.get(f"/api/verifications/{verification_id}/status").status_code == 503
+    assert client.get("/api/employees/employee-2/profile").status_code == 403
+
+
+def test_existing_demo_sessions_are_upgraded_without_retaining_old_access(tmp_path):
+    database_path = tmp_path / "existing.sqlite3"
+    with sqlite3.connect(database_path) as db:
+        db.execute(
+            """CREATE TABLE sessions (
+                token_hash TEXT PRIMARY KEY, employee_id TEXT NOT NULL,
+                session_ref TEXT NOT NULL UNIQUE, verification_id TEXT,
+                decision TEXT NOT NULL DEFAULT 'locked', expires_at REAL NOT NULL
+            )"""
+        )
+        db.execute(
+            "INSERT INTO sessions (token_hash, employee_id, session_ref, verification_id, decision, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (hashlib.sha256(b"old-token").hexdigest(), "employee-2", "old-ref", "old-verification", "real", time.time() + 3600),
+        )
+    settings = Settings(
+        database_path=database_path,
+        verification_service_url="http://verification.test",
+        verification_service_api_key="test-corporate-key",
+        corporate_client_id="demo-portal",
+    )
+    with TestClient(create_app(settings, FakeVerificationService())) as client:
+        client.cookies.set("demo_session", "old-token")
+        assert client.get("/api/sessions/current").json()["status"] == "verification_required"
+        assert client.get("/api/employees/employee-2/profile").status_code == 403
+        verification_id = begin(client, "employee-2")
+        assert client.get(f"/api/verifications/{verification_id}/status").json() == {"status": "pending"}
+    with sqlite3.connect(database_path) as db:
+        assert "subject_user_id" in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
 
 
 def test_duress_has_same_visible_status_and_profile_shape(demo):
@@ -183,7 +237,8 @@ def test_real_http_client_uses_corporate_credential_and_session_reference(tmp_pa
             assert request.headers["Authorization"] == "Bearer private-test-key"
             assert request.url.path == "/v1/corporate/verifications"
             payload = json.loads(request.content)
-            assert payload["expected_user_id"] == "employee-1"
+            assert "expected_user_id" not in payload
+            assert payload["resource_label"] == "Профіль: Мельник Іван Петрович"
             assert payload["session_ref"] == "session-ref"
             return httpx.Response(201, json={"verification_id": "v-1"})
         assert request.headers["Authorization"] == "Bearer private-test-key"
@@ -198,6 +253,6 @@ def test_real_http_client_uses_corporate_credential_and_session_reference(tmp_pa
         corporate_client_id="demo-portal",
     )
     gateway = VerificationClient(settings, transport=httpx.MockTransport(answer))
-    assert gateway.create("employee-1", "session-ref") == {"verification_id": "v-1"}
+    assert gateway.create("Профіль: Мельник Іван Петрович", "session-ref") == {"verification_id": "v-1"}
     assert gateway.result("v-1", "session-ref")[0] == 202
     assert len(observed) == 2

@@ -29,14 +29,13 @@ class VerificationClient:
         except httpx.HTTPError as exc:
             raise VerificationServiceError("Verification service is unavailable") from exc
 
-    def create(self, employee_id: str, session_ref: str) -> dict:
+    def create(self, resource_label: str, session_ref: str) -> dict:
         response = self._request(
             "POST",
             "/v1/corporate/verifications",
             json={
-                "expected_user_id": employee_id,
                 "session_ref": session_ref,
-                "resource_label": "Профіль співробітника",
+                "resource_label": resource_label,
             },
         )
         if response.status_code != 201:

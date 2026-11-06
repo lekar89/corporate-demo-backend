@@ -34,7 +34,7 @@ class PendingResult(BaseModel):
 class CompletedResult(BaseModel):
     verification_id: UUID
     client_id: str
-    expected_user_id: str
+    subject_user_id: str
     session_ref: str
     state: Literal["completed"]
     identity: Literal["match", "no_match", "inconclusive"]
@@ -65,7 +65,7 @@ def create_app(
 
     def require_employee(session: Session, employee_id: str) -> None:
         if session.employee_id != employee_id:
-            raise HTTPException(403, "This employee is not associated with the session")
+            raise HTTPException(403, "This profile is not associated with the session")
 
     def gateway_error() -> HTTPException:
         return HTTPException(503, "Verification service is unavailable")
@@ -100,7 +100,7 @@ def create_app(
         session = current_session(request)
         return {
             "employee_id": session.employee_id,
-            "status": "verified" if session.decision in ("real", "decoy") else "verification_required",
+            "status": "verified" if session.decision in ("real", "decoy") and session.subject_user_id else "verification_required",
         }
 
     @app.delete("/api/sessions/current", status_code=204)
@@ -115,7 +115,10 @@ def create_app(
         # Lock first. A failed service call must never leave old profile access open.
         store.lock(session)
         try:
-            created = CreatedVerification.model_validate(service.create(employee_id, session.session_ref))
+            target_name = EMPLOYEES[employee_id]["profile"]["full_name"]
+            created = CreatedVerification.model_validate(
+                service.create(f"Профіль: {target_name}", session.session_ref)
+            )
         except (VerificationServiceError, ValidationError):
             raise gateway_error() from None
         store.attach_verification(session, str(created.verification_id))
@@ -126,7 +129,7 @@ def create_app(
         session = current_session(request)
         if session.verification_id != verification_id:
             raise HTTPException(404, "Verification not found")
-        if session.decision in ("real", "decoy"):
+        if session.decision in ("real", "decoy") and session.subject_user_id:
             return {"status": "verified"}
         if session.decision in ("failed", "expired"):
             return {"status": session.decision}
@@ -151,8 +154,8 @@ def create_app(
             if (
                 str(result.verification_id) != verification_id
                 or result.client_id != settings.corporate_client_id
-                or result.expected_user_id != session.employee_id
                 or result.session_ref != session.session_ref
+                or result.subject_user_id not in EMPLOYEES
             ):
                 raise ValueError("Result context does not match this session")
         except (ValidationError, ValueError):
@@ -164,7 +167,8 @@ def create_app(
             )
         else:
             decision = "failed"
-        if not store.set_decision(session, verification_id, decision):
+        subject_user_id = result.subject_user_id if decision in ("real", "decoy") else None
+        if not store.set_decision(session, verification_id, decision, subject_user_id):
             raise HTTPException(404, "Verification not found")
         return {"status": "verified" if decision in ("real", "decoy") else "failed"}
 
@@ -172,7 +176,9 @@ def create_app(
     def get_profile(employee_id: str, request: Request) -> dict[str, str]:
         session = current_session(request)
         require_employee(session, employee_id)
-        if session.decision not in ("real", "decoy"):
+        # Demo policy: any verified, enrolled employee may view a selected
+        # fictional profile. The target remains scoped to this web session.
+        if session.decision not in ("real", "decoy") or session.subject_user_id not in EMPLOYEES:
             raise HTTPException(403, "Verification is required")
         field = "decoy_profile" if session.decision == "decoy" else "profile"
         return EMPLOYEES[employee_id][field].copy()
