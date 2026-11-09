@@ -131,8 +131,8 @@ def create_app(
             raise HTTPException(404, "Verification not found")
         if session.decision in ("real", "decoy") and session.subject_user_id:
             return {"status": "verified"}
-        if session.decision in ("failed", "expired"):
-            return {"status": session.decision}
+        if session.decision == "expired":
+            return {"status": "expired"}
 
         try:
             code, payload = service.result(verification_id, session.session_ref)
@@ -155,16 +155,15 @@ def create_app(
                 str(result.verification_id) != verification_id
                 or result.client_id != settings.corporate_client_id
                 or result.session_ref != session.session_ref
-                or result.subject_user_id not in EMPLOYEES
             ):
                 raise ValueError("Result context does not match this session")
         except (ValidationError, ValueError):
             raise gateway_error() from None
 
         if result.identity == "match" and result.liveness == "passed":
-            decision = "decoy" if result.duress_signal == "detected" else (
-                "real" if result.duress_signal == "not_detected" else "failed"
-            )
+            # An unassessed optional signal does not undo a confirmed identity.
+            # A detected signal still selects the decoy profile values.
+            decision = "decoy" if result.duress_signal == "detected" else "real"
         else:
             decision = "failed"
         subject_user_id = result.subject_user_id if decision in ("real", "decoy") else None
@@ -175,10 +174,11 @@ def create_app(
     @app.get("/api/employees/{employee_id}/profile")
     def get_profile(employee_id: str, request: Request) -> dict[str, str]:
         session = current_session(request)
-        require_employee(session, employee_id)
-        # Demo policy: any verified, enrolled employee may view a selected
-        # fictional profile. The target remains scoped to this web session.
-        if session.decision not in ("real", "decoy") or session.subject_user_id not in EMPLOYEES:
+        if employee_id not in EMPLOYEES:
+            raise HTTPException(404, "Employee not found")
+        # A successful verification grants this web session access to every
+        # fictional profile, regardless of the enrolled subject's external ID.
+        if session.decision not in ("real", "decoy") or not session.subject_user_id:
             raise HTTPException(403, "Verification is required")
         field = "decoy_profile" if session.decision == "decoy" else "profile"
         return EMPLOYEES[employee_id][field].copy()

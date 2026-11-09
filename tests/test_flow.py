@@ -86,7 +86,7 @@ def begin(client: TestClient, employee_id: str = "employee-1") -> str:
     return created.json()["verification_id"]
 
 
-def test_pending_then_normal_result_releases_only_selected_profile(demo):
+def test_pending_then_normal_result_releases_all_profiles(demo):
     client, service = demo
     listing = client.get("/api/employees")
     assert listing.status_code == 200
@@ -97,7 +97,9 @@ def test_pending_then_normal_result_releases_only_selected_profile(demo):
     service.finish(verification_id)
     assert client.get(f"/api/verifications/{verification_id}/status").json() == {"status": "verified"}
     assert client.get("/api/employees/employee-1/profile").json()["position"] == "Керівниця відділу закупівель"
-    assert client.get("/api/employees/employee-2/profile").status_code == 403
+    assert client.get("/api/employees/employee-2/profile").json()["position"] == "Аналітик"
+    assert client.delete("/api/sessions/current").status_code == 204
+    assert client.get("/api/employees/employee-2/profile").status_code == 401
 
 
 def test_verified_visitor_can_open_another_employees_selected_profile(demo):
@@ -108,15 +110,42 @@ def test_verified_visitor_can_open_another_employees_selected_profile(demo):
     service.finish(verification_id, subject_user_id="employee-1")
     assert client.get(f"/api/verifications/{verification_id}/status").json() == {"status": "verified"}
     assert client.get("/api/employees/employee-2/profile").json()["position"] == "Аналітик"
-    assert client.get("/api/employees/employee-1/profile").status_code == 403
+    assert client.get("/api/employees/employee-1/profile").json()["position"] == "Керівниця відділу закупівель"
     assert client.get("/api/sessions/current").json()["employee_id"] == "employee-2"
 
 
-def test_unknown_subject_cannot_unlock_selected_profile(demo):
+def test_any_enrolled_subject_can_unlock_all_profiles_after_match(demo):
     client, service = demo
     verification_id = begin(client, "employee-2")
-    service.finish(verification_id, subject_user_id="unknown-user")
-    assert client.get(f"/api/verifications/{verification_id}/status").status_code == 503
+    service.finish(verification_id, subject_user_id="12345")
+    assert client.get(f"/api/verifications/{verification_id}/status").json() == {"status": "verified"}
+    assert client.get("/api/employees/employee-2/profile").status_code == 200
+    assert client.get("/api/employees/employee-1/profile").status_code == 200
+    assert client.get("/api/employees/employee-3/profile").status_code == 200
+    assert client.get("/api/employees/unknown/profile").status_code == 404
+
+
+def test_unassessed_signal_does_not_block_confirmed_identity(demo, tmp_path):
+    client, service = demo
+    verification_id = begin(client, "employee-2")
+    service.finish(verification_id, subject_user_id="12345", duress_signal="not_assessed")
+    # A previous deployment may already have stored this completed result as failed.
+    with sqlite3.connect(tmp_path / "sessions.sqlite3") as db:
+        db.execute(
+            "UPDATE sessions SET decision = 'failed' WHERE verification_id = ?",
+            (verification_id,),
+        )
+    assert client.get(f"/api/verifications/{verification_id}/status").json() == {"status": "verified"}
+    assert client.get("/api/sessions/current").json()["status"] == "verified"
+    for employee_id in ("employee-1", "employee-2", "employee-3"):
+        assert client.get(f"/api/employees/{employee_id}/profile").status_code == 200
+
+
+def test_inconclusive_identity_still_cannot_unlock_profile(demo):
+    client, service = demo
+    verification_id = begin(client, "employee-2")
+    service.finish(verification_id, subject_user_id="12345", identity="inconclusive")
+    assert client.get(f"/api/verifications/{verification_id}/status").json() == {"status": "failed"}
     assert client.get("/api/employees/employee-2/profile").status_code == 403
 
 
@@ -159,6 +188,7 @@ def test_duress_has_same_visible_status_and_profile_shape(demo):
     assert status.json() == {"status": "verified"}
     decoy = client.get("/api/employees/employee-1/profile").json()
     assert decoy["position"] == "Фахівчиня відділу закупівель"
+    assert client.get("/api/employees/employee-2/profile").json()["position"] == "Молодший аналітик"
     assert set(decoy) == {"full_name", "position", "department", "email", "phone", "internal_note"}
     assert "duress" not in str(status.json()).lower()
     assert "decoy" not in str(decoy).lower()
@@ -169,7 +199,6 @@ def test_duress_has_same_visible_status_and_profile_shape(demo):
     [
         ("no_match", "passed", "not_assessed"),
         ("match", "failed", "not_assessed"),
-        ("match", "passed", "not_assessed"),
     ],
 )
 def test_negative_results_keep_profile_locked(demo, identity, liveness, duress_signal):
